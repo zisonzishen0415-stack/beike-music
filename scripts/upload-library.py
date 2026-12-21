@@ -110,6 +110,29 @@ def wrangler_env() -> dict:
     return dict(os.environ, CI="true", WRANGLER_HIDE_BANNER="true", WRANGLER_SEND_METRICS="false")
 
 
+def log(msg: str) -> None:
+    stamp = time.strftime("%H:%M:%S")
+    print(f"[{stamp}] {msg}", flush=True)
+
+
+def load_cache(path: Path) -> dict[str, int]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): int(v) for k, v in raw.items() if isinstance(v, (int, float))}
+    except Exception:
+        pass
+    return {}
+
+
+def save_cache(path: Path, cache: dict[str, int]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(cache, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def bulk_put(lib: Path, ct: str, batch: list[dict], concurrency: int) -> int:
     manifest = lib / f"_upload_{ct.split('/')[1]}.json"
     payload = [{"key": e["key"], "file": e["file"]} for e in batch]
@@ -118,35 +141,74 @@ def bulk_put(lib: Path, ct: str, batch: list[dict], concurrency: int) -> int:
         f'npx --yes wrangler r2 bulk put {BUCKET} --remote -y --filename "{manifest}" --ct {ct} '
         f'--cc "{IMMUTABLE}" --concurrency {concurrency}'
     )
-    print(f"  bulk put {ct}: {len(batch)} 个（并发 {concurrency}）", flush=True)
+    log(f"  bulk put {ct}: {len(batch)} 个（并发 {concurrency}）")
     return subprocess.call(cmd, shell=True, env=wrangler_env())
 
 
-def upload_group(lib: Path, paced: PacedSession, ct: str, entries: list[dict], chunk: int, concurrency: int) -> bool:
-    print(f"[{ct}] 共 {len(entries)} 个对象", flush=True)
+def upload_group(
+    lib: Path,
+    paced: PacedSession,
+    ct: str,
+    entries: list[dict],
+    chunk: int,
+    concurrency: int,
+    cache: dict[str, int],
+    cache_path: Path,
+) -> bool:
+    log(f"[{ct}] 共 {len(entries)} 个对象")
     for pos in range(0, len(entries), chunk):
         part = entries[pos:pos + chunk]
-        batch = audit(paced, part)
-        skipped = len(part) - len(batch)
+        cached_count = 0
+        need_probe = []
+        for e in part:
+            if cache.get(e["key"]) == e["size"]:
+                cached_count += 1
+            else:
+                need_probe.append(e)
+        if not need_probe:
+            log(f"[{ct}] {pos + len(part)}/{len(entries)} 缓存命中跳过 {cached_count}")
+            continue
+        batch = audit(paced, need_probe)
+        batch_keys = {e["key"] for e in batch}
+        probed_ok = 0
+        for e in need_probe:
+            if e["key"] not in batch_keys:
+                cache[e["key"]] = e["size"]
+                probed_ok += 1
+        if probed_ok:
+            save_cache(cache_path, cache)
+        skipped = cached_count + probed_ok
         if not batch:
-            print(f"[{ct}] {pos + len(part)}/{len(entries)} 已在桶里，跳过 {skipped}", flush=True)
+            log(f"[{ct}] {pos + len(part)}/{len(entries)} 已在桶里，跳过 {skipped}（缓存 {cached_count} / HEAD {probed_ok}）")
             continue
         rc = 1
-        for attempt in range(1, 7):
+        for attempt in range(1, 13):
             rc = bulk_put(lib, ct, batch, concurrency)
             if rc == 0:
+                for e in batch:
+                    cache[e["key"]] = e["size"]
+                save_cache(cache_path, cache)
                 break
             wait = min(90, 10 * attempt + random.randint(0, 5))
-            print(f"  块失败 rc={rc}，{wait}s 后核对并重试（第 {attempt} 次）", flush=True)
+            log(f"  块失败 rc={rc}，{wait}s 后核对并重试（第 {attempt}/12 次）")
             time.sleep(wait)
-            batch = audit(paced, batch)
+            remaining = audit(paced, batch)
+            remaining_keys = {e["key"] for e in remaining}
+            done_now = 0
+            for e in batch:
+                if e["key"] not in remaining_keys:
+                    cache[e["key"]] = e["size"]
+                    done_now += 1
+            if done_now:
+                save_cache(cache_path, cache)
+            batch = remaining
             if not batch:
                 rc = 0
                 break
         if rc != 0:
-            print(f"[{ct}] 块重试耗尽，停止本组（重新运行本脚本可续传）", flush=True)
+            log(f"[{ct}] 块重试耗尽，停止本组（重新运行本脚本可续传）")
             return False
-        print(f"[{ct}] {pos + len(part)}/{len(entries)} 完成（跳过已存在 {skipped}）", flush=True)
+        log(f"[{ct}] {pos + len(part)}/{len(entries)} 完成（跳过已存在 {skipped}：缓存 {cached_count} / HEAD {probed_ok}）")
     return True
 
 
@@ -159,7 +221,7 @@ def put_index(lib: Path) -> int:
         f'npx --yes wrangler r2 object put {BUCKET}/library.json --remote --file "{tmp}" '
         f'--ct "application/json; charset=utf-8" --ce gzip --cc "public, max-age=300"'
     )
-    print(f"上传 library.json（{len(raw)} B → gzip {len(gz)} B）", flush=True)
+    log(f"上传 library.json（{len(raw)} B → gzip {len(gz)} B）")
     return subprocess.call(cmd, shell=True, env=wrangler_env())
 
 
@@ -175,30 +237,47 @@ def main() -> int:
     paced = PacedSession()
     entries = collect(lib)
     total_bytes = sum(e["size"] for e in entries)
-    print(f"library.json 引用 {len(entries)} 个对象，{total_bytes / 1024 ** 3:.2f} GB", flush=True)
+    log(f"library.json 引用 {len(entries)} 个对象，{total_bytes / 1024 ** 3:.2f} GB")
 
     if args.audit_only:
         missing = audit(paced, entries)
-        print(f"核对完成：已在桶里 {len(entries) - len(missing)}，缺 {len(missing)}", flush=True)
+        log(f"核对完成：已在桶里 {len(entries) - len(missing)}，缺 {len(missing)}")
         for e in missing[:20]:
             print("  缺:", e["key"])
         return 0 if not missing else 1
+
+    cache_path = lib / "_uploaded_ok.json"
+    cache = load_cache(cache_path)
+    if cache:
+        log(f"已加载本地上传缓存：{len(cache)} 个对象")
 
     groups: dict[str, list[dict]] = {}
     for e in entries:
         groups.setdefault(e["ct"], []).append(e)
     for ct, items in groups.items():
-        if not upload_group(lib, paced, ct, items, args.chunk, args.concurrency):
+        if not upload_group(lib, paced, ct, items, args.chunk, args.concurrency, cache, cache_path):
             return 1
 
-    print("全量复核中（逐个 HEAD 确认，约需数分钟）…", flush=True)
-    missing = audit(paced, entries)
-    if missing:
-        print(f"复核发现还有 {len(missing)} 个没传上，先不传索引。例：{missing[0]['key']}", flush=True)
+    uncached = [e for e in entries if cache.get(e["key"]) != e["size"]]
+    if uncached:
+        log(f"核对 {len(uncached)} 个未记录缓存的对象…")
+        missing = audit(paced, uncached)
+        if missing:
+            log(f"复核发现还有 {len(missing)} 个没传上，先不传索引。例：{missing[0]['key']}")
+            return 1
+        for e in uncached:
+            cache[e["key"]] = e["size"]
+        save_cache(cache_path, cache)
+
+    sample = random.sample(entries, min(40, len(entries)))
+    log(f"抽检 {len(sample)} 个随机对象确认线上可读…")
+    bad = audit(paced, sample)
+    if bad:
+        log(f"抽检发现 {len(bad)} 个异常，先不传索引。例：{bad[0]['key']}")
         return 1
-    print("全部对象已在桶里且大小一致。", flush=True)
+    log("全部对象已就位（抽检通过）。")
     rc = put_index(lib)
-    print("索引上传完成" if rc == 0 else f"索引上传失败 rc={rc}", flush=True)
+    log("索引上传完成" if rc == 0 else f"索引上传失败 rc={rc}")
     return rc
 
 

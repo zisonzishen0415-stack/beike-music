@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>贝壳音乐 · 曲谱库</title>
-  <meta name="description" content="贝壳音乐曲谱库：按歌名、拼音、首字母或歌手模糊搜索，PDF 与图片谱在线预览。">
+  <meta name="description" content="贝壳音乐曲谱库。搜歌名、歌手、拼音或首字母，点开就能看谱。">
   <meta name="theme-color" content="#fff9f1">
   <link rel="icon" href="assets/brand-mark.png" type="image/png">
-  <link rel="stylesheet" href="assets/style.css?v=23">
+  <link rel="stylesheet" href="assets/style.css?v=25">
 </head>
 <body>
   <a class="skip-link" href="#results">跳到曲谱列表</a>
@@ -26,7 +26,7 @@
 
       <form class="searchbar" id="searchbox" role="search">
         <span class="prompt" aria-hidden="true">&gt;</span>
-        <input id="search" type="search" placeholder="搜歌名 / 拼音 / 首字母 / 歌手" autocomplete="off" spellcheck="false" aria-label="搜索曲谱">
+        <input id="search" type="search" placeholder="搜歌名、歌手、拼音或首字母" autocomplete="off" spellcheck="false" aria-label="搜索曲谱">
         <kbd class="search-kbd" aria-hidden="true">/</kbd>
         <button id="clear-search" class="clear-search" type="button" aria-label="清空搜索" hidden>×</button>
         <button id="search-submit" class="search-submit" type="submit">搜索</button>
@@ -36,24 +36,31 @@
     <main class="archive" id="library-view" data-app-panel="library">
       <section class="works">
         <div class="works-head">
-          <h1 id="works-title">全部曲谱 <span>/ ALL WORKS</span></h1>
+          <h1 id="works-title">全部曲谱</h1>
           <div class="works-tools">
-            <div class="works-count"><b id="stat-count">—</b> ITEMS</div>
+            <div class="works-count">共 <b id="stat-count">—</b> 首</div>
             <label class="sort-box">
-              <span>SORT</span>
+              <span>排序</span>
               <select id="sort">
-                <option value="relevance">RELEVANCE</option>
-                <option value="title">TITLE</option>
-                <option value="newest">NEWEST</option>
-                <option value="largest">SIZE</option>
+                <option value="relevance">相关度</option>
+                <option value="title">歌名</option>
+                <option value="newest">最新</option>
+                <option value="largest">大小</option>
               </select>
             </label>
             <div id="view-toggle" class="view-toggle" role="group" aria-label="视图">
-              <button type="button" data-view="grid" class="active" aria-label="网格视图">GRID</button>
-              <button type="button" data-view="list" aria-label="列表视图">LIST</button>
+              <button type="button" data-view="grid" class="active" aria-label="网格视图">网格</button>
+              <button type="button" data-view="list" aria-label="列表视图">列表</button>
             </div>
             <button class="btn-line upload-link" type="button" data-upload-open>上传曲谱</button>
           </div>
+        </div>
+
+        <div id="inst-filter" class="inst-filter" role="group" aria-label="谱种筛选">
+          <button type="button" data-inst="all" class="active" aria-pressed="true">全部</button>
+          <button type="button" data-inst="简谱" aria-pressed="false">简谱</button>
+          <button type="button" data-inst="吉他谱" aria-pressed="false">吉他谱</button>
+          <button type="button" data-inst="other" aria-pressed="false">其他</button>
         </div>
 
         <div id="results" class="results grid" aria-live="polite" aria-busy="true">
@@ -66,29 +73,28 @@
           <div class="work-card is-skeleton" aria-hidden="true"><span class="work-cover"></span><span class="work-caption"><span class="skeleton-line w55"></span><span class="skeleton-line w30"></span></span></div>
           <div class="work-card is-skeleton" aria-hidden="true"><span class="work-cover"></span><span class="work-caption"><span class="skeleton-line w65"></span><span class="skeleton-line w35"></span></span></div>
         </div>
-        <div id="sentinel" class="sentinel" hidden><span>SCROLL FOR MORE</span></div>
+        <div id="sentinel" class="sentinel" hidden><span>继续下滑加载更多</span></div>
       </section>
     </main>
 
     <section class="archive setlists-archive" id="setlists-view" data-app-panel="setlists" hidden>
       <div id="setlist-index">
         <div class="setlists-head">
-          <h1>演出歌单 <span>/ SETLISTS</span></h1>
+          <h1>演出歌单</h1>
           <div class="setlists-actions">
             <button id="new-setlist" class="btn-dark" type="button">新建歌单</button>
             <button class="btn-line upload-link" type="button" data-upload-open>上传曲谱</button>
           </div>
         </div>
         <div id="setlists-list" class="setlists-list"></div>
-        <p class="setlists-note">歌单保存在这台设备上。换设备用「分享」发链接。</p>
+        <p class="setlists-note">歌单只存在这台设备上，换设备时用「分享」把歌单发过去。</p>
       </div>
       <div id="setlist-detail" class="setlist-detail" hidden></div>
     </section>
 
     <footer class="footer">
-      <p>© 2026 贝壳音乐 / BEI KE MUSIC</p>
+      <p>© 2026 贝壳音乐</p>
       <p>曲谱仅供学习交流，版权归原作者所有</p>
-      <p>POWERED BY ZISONZISHEN · GITHUB PAGES</p>
     </footer>
   </div>
 
@@ -101,15 +107,16 @@
           <h2 id="viewer-title">—</h2>
         </div>
         <div class="viewer-actions">
-          <button id="info-toggle" class="btn ghost info-toggle" type="button" aria-expanded="false">INFO</button>
-          <button id="viewer-add-setlist" class="btn ghost add-setlist-btn" type="button">歌单</button>
+          <button id="info-toggle" class="btn ghost info-toggle" type="button" aria-expanded="false">信息</button>
+          <button id="viewer-add-setlist" class="btn ghost add-setlist-btn" type="button">加入歌单</button>
           <a id="viewer-download" class="btn primary" download>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
               <path d="M12 3.5v11M7.5 10l4.5 4.5 4.5-4.5M4.5 19.5h15"></path>
             </svg>
-            DOWNLOAD
+            下载
           </a>
-          <button id="viewer-copy" class="btn ghost" type="button">COPY LINK</button>
+          <button id="viewer-copy" class="btn ghost" type="button">复制链接</button>
+          <button id="viewer-fullscreen" class="btn ghost" type="button">全屏</button>
           <button class="icon-btn" type="button" data-close aria-label="关闭预览">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
               <path d="M6 6l12 12M18 6L6 18"></path>
@@ -118,19 +125,26 @@
         </div>
       </header>
 
+      <div id="viewer-setlist-bar" class="viewer-setlist-bar" hidden>
+        <button id="setlist-prev" type="button" class="mini-btn">← 上一首</button>
+        <span id="setlist-pos" class="setlist-pos"></span>
+        <button id="setlist-next" type="button" class="mini-btn">下一首 →</button>
+      </div>
+
       <div class="viewer-body">
         <div class="viewer-stage" id="viewer-stage">
-          <div class="page-loading" id="page-loading">LOADING…</div>
+          <div class="page-loading" id="page-loading">载入中…</div>
           <canvas id="pdf-canvas" hidden></canvas>
           <img id="image-page" alt="" hidden>
         </div>
         <aside class="viewer-info" id="viewer-info">
           <dl>
-            <dt>作者 / AUTHOR</dt><dd id="info-composer">—</dd>
-            <dt>页数 / PAGES</dt><dd id="info-pages">—</dd>
-            <dt>大小 / SIZE</dt><dd id="info-size">—</dd>
-            <dt>格式 / FORMAT</dt><dd id="info-format">—</dd>
-            <dt>来源 / SOURCE</dt><dd id="info-source" class="source">—</dd>
+            <dt>歌手</dt><dd id="info-composer">—</dd>
+            <dt>谱种</dt><dd id="info-instrument">—</dd>
+            <dt>页数</dt><dd id="info-pages">—</dd>
+            <dt>大小</dt><dd id="info-size">—</dd>
+            <dt>格式</dt><dd id="info-format">—</dd>
+            <dt>来源</dt><dd id="info-source" class="source">—</dd>
           </dl>
           <div id="info-tags" class="info-tags"></div>
         </aside>
@@ -147,6 +161,7 @@
         </span>
         <button id="next-page" class="page-nav-btn" type="button" aria-label="下一页">→</button>
         <div class="zoom">
+          <button id="zoom-fit" class="zoom-fit" type="button" title="适合宽度">适宽</button>
           <button id="zoom-out" class="page-nav-btn" type="button" aria-label="缩小">-</button>
           <button id="zoom-label" class="zoom-reset" type="button" title="恢复整页">100%</button>
           <button id="zoom-in" class="page-nav-btn" type="button" aria-label="放大">+</button>
@@ -165,14 +180,14 @@
       </div>
       <form id="setlist-form" class="modal-body">
         <label class="field">名称
-          <input id="setlist-name" required maxlength="60" placeholder="例如：周六演出">
+          <input id="setlist-name" required maxlength="60" placeholder="比如：周六演出">
         </label>
         <div class="field-row">
           <label class="field">日期
             <input id="setlist-date" type="date">
           </label>
           <label class="field">场地
-            <input id="setlist-venue" maxlength="60" placeholder="例如：XX Livehouse">
+            <input id="setlist-venue" maxlength="60" placeholder="比如：育音堂">
           </label>
         </div>
         <div class="modal-actions">
@@ -193,7 +208,7 @@
       <div class="modal-body">
         <div class="picker-search">
           <span aria-hidden="true">&gt;</span>
-          <input id="picker-search" type="search" placeholder="搜歌名 / 拼音 / 首字母 / 歌手" autocomplete="off">
+          <input id="picker-search" type="search" placeholder="搜歌名、歌手、拼音或首字母" autocomplete="off">
         </div>
         <div class="picker-tabs">
           <button type="button" class="active" data-picker-tab="library">从曲库添加</button>
@@ -202,10 +217,10 @@
         <div id="picker-results" class="picker-results"></div>
         <form id="pending-form" class="pending-form" hidden>
           <label class="field">歌名
-            <input id="pending-title" required maxlength="80" placeholder="例如：遇见">
+            <input id="pending-title" required maxlength="80" placeholder="比如：遇见">
           </label>
           <label class="field">歌手
-            <input id="pending-composer" maxlength="60" placeholder="例如：孙燕姿">
+            <input id="pending-composer" maxlength="60" placeholder="比如：孙燕姿">
           </label>
           <button type="submit" class="btn-dark">添加到歌单</button>
         </form>
@@ -235,29 +250,29 @@
         <button class="icon-btn" type="button" data-modal-close aria-label="关闭">×</button>
       </div>
       <div class="modal-body">
-        <div id="upload-setup">
-          <p class="upload-note">第一次上传，粘贴一次 GitHub token。它只保存在这台设备，不会公开。</p>
+        <form id="upload-setup">
+          <p class="upload-note">首次上传需要填一次 GitHub token，只存在这台设备上，不会公开。</p>
           <label class="field">GitHub token
             <input id="upload-token" type="password" autocomplete="off" placeholder="github_pat_...">
           </label>
           <details class="upload-help">
-            <summary>第一次用？看怎么获取</summary>
+            <summary>怎么拿到 token</summary>
             <ol class="upload-steps">
-              <li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">新建 fine-grained token</a></li>
-              <li>Repository access 只选 beike-music</li>
-              <li>Permissions 里把 Contents 设为 Read and write</li>
+              <li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">打开 GitHub 新建 fine-grained token</a></li>
+              <li>Repository access 选 beike-music</li>
+              <li>Contents 权限设为 Read and write</li>
               <li>生成后粘贴到上面</li>
             </ol>
           </details>
           <p id="upload-setup-status" class="upload-status"></p>
           <div class="upload-actions">
-            <button id="upload-save-token" class="btn-dark" type="button">保存并继续</button>
+            <button id="upload-save-token" class="btn-dark" type="submit">保存并继续</button>
           </div>
-        </div>
+        </form>
         <div id="upload-main" hidden>
           <div id="upload-drop" class="drop-zone" tabindex="0" role="button" aria-label="选择或拖入曲谱文件">
-            <strong>拖入曲谱文件，或点击选择</strong>
-            <span>PDF / 图片 / ZIP，可多选</span>
+            <strong>把曲谱拖到这里，或点一下选择</strong>
+            <span>PDF、图片或 ZIP，可多选</span>
             <input id="upload-files" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.zip" hidden>
           </div>
           <div id="upload-list" class="upload-list"></div>
@@ -266,7 +281,7 @@
             <button id="upload-commit" class="btn-dark" type="button" disabled>开始上传</button>
             <button id="upload-forget" class="link-btn" type="button">清除 token</button>
           </div>
-          <p class="upload-note">提交后自动入库，约 1–2 分钟上线。</p>
+          <p class="upload-note">提交后自动入库，一两分钟后就能在站里看到。</p>
         </div>
       </div>
     </div>
@@ -274,6 +289,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="assets/app.js?v=23"></script>
+  <script type="module" src="assets/app.js?v=25"></script>
 </body>
 </html>

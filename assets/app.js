@@ -8,11 +8,13 @@ const ZOOM_MAX = 3;
 
 const state = {
   items: [],
+  defaultSorted: [],
   filtered: [],
   visible: PAGE_SIZE,
   query: "",
   sort: "relevance",
   view: "grid",
+  instrument: "all",
 };
 
 const collator = new Intl.Collator("zh-Hans-CN", { sensitivity: "base", numeric: true });
@@ -23,6 +25,7 @@ const el = {
   clearSearch: document.getElementById("clear-search"),
   sort: document.getElementById("sort"),
   viewToggle: document.getElementById("view-toggle"),
+  instFilter: document.getElementById("inst-filter"),
   results: document.getElementById("results"),
   sentinel: document.getElementById("sentinel"),
   worksTitle: document.getElementById("works-title"),
@@ -33,6 +36,11 @@ const el = {
   viewerKicker: document.getElementById("viewer-kicker"),
   viewerDownload: document.getElementById("viewer-download"),
   viewerCopy: document.getElementById("viewer-copy"),
+  viewerFullscreen: document.getElementById("viewer-fullscreen"),
+  viewerSetlistBar: document.getElementById("viewer-setlist-bar"),
+  setlistPrev: document.getElementById("setlist-prev"),
+  setlistNext: document.getElementById("setlist-next"),
+  setlistPos: document.getElementById("setlist-pos"),
   infoToggle: document.getElementById("info-toggle"),
   stage: document.getElementById("viewer-stage"),
   stageHint: document.getElementById("stage-hint"),
@@ -47,7 +55,9 @@ const el = {
   zoomIn: document.getElementById("zoom-in"),
   zoomOut: document.getElementById("zoom-out"),
   zoomLabel: document.getElementById("zoom-label"),
+  zoomFit: document.getElementById("zoom-fit"),
   infoComposer: document.getElementById("info-composer"),
+  infoInstrument: document.getElementById("info-instrument"),
   infoPages: document.getElementById("info-pages"),
   infoSize: document.getElementById("info-size"),
   infoFormat: document.getElementById("info-format"),
@@ -105,6 +115,9 @@ let pdfPageSize = { w: 0, h: 0 };
 let pendingAnchor = null;
 let hintTimer = 0;
 let lastFocus = null;
+let wakeLock = null;
+let viewerSetlist = null;
+let preloadedImageUrl = "";
 const coarsePointer = window.matchMedia("(pointer: coarse)");
 
 /* ---------- utilities ---------- */
@@ -160,7 +173,7 @@ function highlight(text, query) {
 }
 
 const formatLabel = (item) => (item.format === "pdf" ? "PDF" : "图片");
-const formatShort = (item) => (item.format === "pdf" ? "PDF" : "IMG");
+const formatShort = (item) => (item.format === "pdf" ? "PDF" : "图片");
 
 /* ---------- URL state ---------- */
 
@@ -171,10 +184,13 @@ function readUrlState() {
   state.sort = ["relevance", "title", "newest", "largest"].includes(sort) ? sort : "relevance";
   const view = params.get("view");
   state.view = view === "list" || view === "grid" ? view : localStorage.getItem("puji-view") === "list" ? "list" : "grid";
+  const inst = params.get("inst");
+  state.instrument = ["all", "简谱", "吉他谱", "other"].includes(inst) ? inst : "all";
   el.search.value = state.query;
   el.sort.value = state.sort;
   el.clearSearch.hidden = !state.query;
   setViewButtons();
+  setInstButtons();
 }
 
 function updateUrlState() {
@@ -182,8 +198,26 @@ function updateUrlState() {
   if (state.query) params.set("q", state.query);
   if (state.sort !== "relevance") params.set("sort", state.sort);
   if (state.view !== "grid") params.set("view", state.view);
+  if (state.instrument !== "all") params.set("inst", state.instrument);
   const search = params.toString();
   history.replaceState(null, "", `${location.pathname}${search ? `?${search}` : ""}${location.hash}`);
+}
+
+function setInstButtons() {
+  if (!el.instFilter) return;
+  el.instFilter.querySelectorAll("button[data-inst]").forEach((button) => {
+    const active = button.dataset.inst === state.instrument;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+}
+
+function matchesInstrument(item, inst) {
+  if (!inst || inst === "all") return true;
+  const value = String(item.instrument || "").trim();
+  if (inst === "简谱") return value === "简谱";
+  if (inst === "吉他谱") return value === "吉他谱";
+  return value !== "简谱" && value !== "吉他谱";
 }
 
 function setViewButtons() {
@@ -254,22 +288,34 @@ function scoreItem(item, tokens) {
 
 function applyFilters() {
   const tokens = tokenize(state.query);
-  const list = state.items
-    .map((item) => ({ item, score: tokens.length ? scoreItem(item, tokens) : 0 }))
-    .filter((entry) => entry.score >= 0);
+  const base = state.defaultSorted.length === state.items.length ? state.defaultSorted : state.items;
+  let result;
 
-  const sorters = {
-    relevance: (a, b) => (b.score - a.score) || collator.compare(a.item.title, b.item.title),
-    title: (a, b) => collator.compare(a.item.title, b.item.title),
-    newest: (a, b) => (b.item._date - a.item._date) || collator.compare(a.item.title, b.item.title),
-    largest: (a, b) => (b.item._bytes - a.item._bytes) || collator.compare(a.item.title, b.item.title),
-  };
+  if (!tokens.length && (state.sort === "relevance" || state.sort === "title")) {
+    result = state.instrument === "all"
+      ? base.slice()
+      : base.filter((item) => matchesInstrument(item, state.instrument));
+  } else {
+    const list = base
+      .filter((item) => matchesInstrument(item, state.instrument))
+      .map((item) => ({ item, score: tokens.length ? scoreItem(item, tokens) : 0 }))
+      .filter((entry) => entry.score >= 0);
 
-  list.sort(sorters[state.sort] || sorters.relevance);
-  state.filtered = list.map((entry) => {
-    entry.item._score = entry.score;
-    return entry.item;
-  });
+    const sorters = {
+      relevance: (a, b) => (b.score - a.score) || collator.compare(a.item.title, b.item.title),
+      title: (a, b) => collator.compare(a.item.title, b.item.title),
+      newest: (a, b) => (b.item._date - a.item._date) || collator.compare(a.item.title, b.item.title),
+      largest: (a, b) => (b.item._bytes - a.item._bytes) || collator.compare(a.item.title, b.item.title),
+    };
+
+    list.sort(sorters[state.sort] || sorters.relevance);
+    result = list.map((entry) => {
+      entry.item._score = entry.score;
+      return entry.item;
+    });
+  }
+
+  state.filtered = result;
   state.visible = PAGE_SIZE;
   renderResults();
   updateWorksTitle();
@@ -279,25 +325,27 @@ function applyFilters() {
 
 function updateWorksTitle() {
   el.worksTitle.innerHTML = state.query
-    ? "搜索结果 <span>/ SEARCH RESULTS</span>"
-    : "全部曲谱 <span>/ ALL WORKS</span>";
+    ? "搜索结果"
+    : "全部曲谱";
 }
 
 /* ---------- results ---------- */
 
 function cardMarkup(item) {
-  const sub = item.composer || "未标注作者";
-  const pages = item.pages ? `${item.pages}P` : "--";
+  const sub = item.composer || "未标注歌手";
+  const pages = item.pages ? `${item.pages} 页` : "—";
+  const instLabel = item.instrument || formatShort(item);
+  const keyTag = (item.tags || []).find((tag) => /调$/.test(tag));
 
   return `<button class="work-card" type="button" data-id="${escapeHtml(item.id)}" aria-label="预览 ${escapeHtml(item.title)}">
     <span class="work-cover">
       <img src="${escapeHtml(item.thumb)}" alt="" loading="lazy" decoding="async">
-      <span class="work-open" aria-hidden="true">OPEN</span>
+      <span class="work-open" aria-hidden="true">看谱</span>
     </span>
     <span class="work-caption">
       <span class="work-title">${highlight(item.title, state.query)}</span>
-      <span class="work-sub">${escapeHtml(sub)}</span>
-      <span class="work-meta"><span class="work-fmt">${formatShort(item)}</span><span>${escapeHtml(pages)}</span><span class="work-size">${fmtBytes(item._bytes)}</span></span>
+      <span class="work-sub">${highlight(sub, state.query)}</span>
+      <span class="work-meta"><span class="work-fmt">${escapeHtml(instLabel)}</span>${keyTag ? `<span class="work-key">${escapeHtml(keyTag)}</span>` : ""}<span>${escapeHtml(pages)}</span><span class="work-size">${fmtBytes(item._bytes)}</span></span>
     </span>
   </button>`;
 }
@@ -305,15 +353,13 @@ function cardMarkup(item) {
 function emptyMarkup() {
   if (!state.items.length) {
     return `<div class="state">
-      <p class="state-code">NO_DATA</p>
-      <h2>曲谱库还是空的</h2>
-      <p>点「上传曲谱」把 PDF / 图片传到 GitHub 的 <code>uploads/</code>，Actions 会自动入库并发布，约 1–2 分钟后刷新。</p>
+      <h2>曲谱库没加载上</h2>
+      <p>检查一下网络再刷新。也可以先点「上传曲谱」补几份。</p>
     </div>`;
   }
   return `<div class="state">
-    <p class="state-code">NO_RESULTS</p>
     <h2>${state.query ? `没有找到「${escapeHtml(state.query)}」` : "没有可显示的曲谱"}</h2>
-    <p>换个歌名、拼音、首字母或歌手片段再试。</p>
+    <p>换个歌名、歌手，或者用拼音、首字母试试。</p>
     <button type="button" class="state-action" data-action="clear">清空搜索</button>
   </div>`;
 }
@@ -326,7 +372,7 @@ function attachImageFallbacks() {
       if (parent && !parent.querySelector(".fallback")) {
         const fallback = document.createElement("span");
         fallback.className = "fallback";
-        fallback.textContent = "无图";
+        fallback.textContent = "无封面";
         fallback.setAttribute("aria-hidden", "true");
         parent.appendChild(fallback);
       }
@@ -347,7 +393,7 @@ function renderResults() {
 
   const slice = state.filtered.slice(0, state.visible);
   const listHead = state.view === "list"
-    ? `<div class="list-head" aria-hidden="true"><span></span><span>曲名 / TITLE</span><span>作者 / AUTHOR</span><span>页数 · 大小</span></div>`
+    ? `<div class="list-head" aria-hidden="true"><span></span><span>曲名</span><span>歌手</span><span>页数 · 大小</span></div>`
     : "";
   el.results.innerHTML = listHead + slice.map(cardMarkup).join("");
   el.sentinel.hidden = state.visible >= state.filtered.length;
@@ -383,13 +429,14 @@ function destroyPdf() {
 
 function fillInfo(item) {
   el.viewerTitle.textContent = item.title;
-  el.viewerKicker.textContent = `BEI KE MUSIC / ${item.format === "pdf" ? "PDF SCORE" : "IMAGE SCORE"}`;
+  el.viewerKicker.textContent = [item.category, item.instrument].filter(Boolean).join(" · ") || "曲谱";
   el.infoComposer.textContent = item.composer || "未标注";
+  el.infoInstrument.textContent = item.instrument || "未标注";
   el.infoPages.textContent = `${totalPages(item)} 页`;
   el.infoSize.textContent = fmtBytes(item._bytes);
   el.infoFormat.textContent = formatLabel(item);
   el.infoSource.textContent = item.source || "—";
-  el.infoTags.innerHTML = (item.tags || []).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("");
+  el.infoTags.innerHTML = (item.tags || []).map((tag) => `<button type="button" class="info-tag" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`).join("");
 }
 
 function renderPageStrip() {
@@ -456,7 +503,7 @@ function stageInnerSize() {
   };
 }
 
-async function renderPdfPage(token) {
+async function renderPdfPage(token, offscreen = false) {
   if (!pdfDoc) return;
   const seq = ++renderSeq;
   const page = await pdfDoc.getPage(pageNum);
@@ -473,16 +520,25 @@ async function renderPdfPage(token) {
   const pixelBudget = 12_000_000;
   const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2.5, Math.sqrt(pixelBudget / (cssW * cssH))));
   const viewport = page.getViewport({ scale: scale * dpr });
-
-  el.canvas.width = Math.max(1, Math.floor(viewport.width));
-  el.canvas.height = Math.max(1, Math.floor(viewport.height));
-  el.canvas.style.width = `${Math.max(1, Math.floor(viewport.width / dpr))}px`;
-  el.canvas.style.height = `${Math.max(1, Math.floor(viewport.height / dpr))}px`;
+  const targetW = Math.max(1, Math.floor(viewport.width));
+  const targetH = Math.max(1, Math.floor(viewport.height));
+  const styleW = `${Math.max(1, Math.floor(viewport.width / dpr))}px`;
+  const styleH = `${Math.max(1, Math.floor(viewport.height / dpr))}px`;
 
   if (renderTask) {
     try { renderTask.cancel(); } catch { /* already finished */ }
   }
-  const context = el.canvas.getContext("2d", { alpha: false });
+
+  const useOffscreen = offscreen && !el.canvas.hidden;
+  const buffer = useOffscreen ? document.createElement("canvas") : el.canvas;
+  buffer.width = targetW;
+  buffer.height = targetH;
+  if (!useOffscreen) {
+    el.canvas.style.width = styleW;
+    el.canvas.style.height = styleH;
+  }
+
+  const context = buffer.getContext("2d", { alpha: false });
   renderTask = page.render({ canvasContext: context, viewport });
   try {
     await renderTask.promise;
@@ -491,9 +547,25 @@ async function renderPdfPage(token) {
     throw error;
   }
   if (token !== loadSeq || seq !== renderSeq) return;
+
+  if (useOffscreen) {
+    el.canvas.width = targetW;
+    el.canvas.height = targetH;
+    el.canvas.style.width = styleW;
+    el.canvas.style.height = styleH;
+    el.canvas.getContext("2d", { alpha: false }).drawImage(buffer, 0, 0);
+  }
   el.canvas.hidden = false;
+  el.pageLoading.classList.remove("is-overlay");
   el.pageLoading.hidden = true;
+  if (zoom <= 1.02) {
+    el.stage.scrollTop = 0;
+    el.stage.scrollLeft = 0;
+  }
   consumePendingAnchor();
+  if (pageNum < totalPages(current)) {
+    pdfDoc.getPage(pageNum + 1).catch(() => {});
+  }
 }
 
 function layoutImage() {
@@ -585,6 +657,97 @@ function toggleZoomAt(clientX, clientY) {
   setZoom(target, anchor);
 }
 
+function toggleFitWidth() {
+  const target = fitWidthZoom();
+  if (Math.abs(zoom - target) > 0.08) setZoom(target);
+  else setZoom(1);
+}
+
+async function acquireWakeLock() {
+  if (!("wakeLock" in navigator) || el.viewer.hidden) return;
+  try {
+    if (wakeLock && !wakeLock.released) return;
+    wakeLock = await navigator.wakeLock.request("screen");
+    wakeLock.addEventListener("release", () => { wakeLock = null; }, { once: true });
+  } catch {
+    /* unsupported or denied */
+  }
+}
+
+function releaseWakeLock() {
+  if (!wakeLock) return;
+  try { wakeLock.release().catch(() => {}); } catch { /* ignore */ }
+  wakeLock = null;
+}
+
+function renderViewerSetlistBar() {
+  if (!el.viewerSetlistBar) return;
+  if (!viewerSetlist || !viewerSetlist.items.length) {
+    el.viewerSetlistBar.hidden = true;
+    return;
+  }
+  const item = viewerSetlist.items[viewerSetlist.pos];
+  const noteText = item?.note ? ` · ${item.note}` : "";
+  el.viewerSetlistBar.hidden = false;
+  el.setlistPos.textContent = `${viewerSetlist.pos + 1}/${viewerSetlist.items.length} · ${item?.title || ""}${noteText}`;
+  el.setlistPrev.disabled = viewerSetlist.pos <= 0;
+  el.setlistNext.disabled = viewerSetlist.pos >= viewerSetlist.items.length - 1;
+}
+
+function stepViewerSetlist(delta) {
+  if (!viewerSetlist) return;
+  const targetPos = viewerSetlist.pos + delta;
+  if (targetPos < 0 || targetPos >= viewerSetlist.items.length) return;
+  viewerSetlist.pos = targetPos;
+  const entry = viewerSetlist.items[targetPos];
+  openViewer(entry.scoreId, 1, null, true);
+}
+
+function buildViewerSetlist(sl, targetScoreId = null) {
+  if (!sl) return null;
+  const playable = [];
+  for (const item of sl.items) {
+    if (item.kind !== "score") continue;
+    const score = state.items.find((candidate) => candidate.id === item.scoreId);
+    if (!score) continue;
+    playable.push({ scoreId: score.id, title: score.title, note: item.note || "" });
+  }
+  if (!playable.length) return null;
+  const found = targetScoreId ? playable.findIndex((entry) => entry.scoreId === targetScoreId) : 0;
+  return { items: playable, pos: found >= 0 ? found : 0 };
+}
+
+async function downloadCurrentScore(event) {
+  if (!current) return;
+  event.preventDefault();
+  const url = el.viewerDownload.href;
+  const filename = el.viewerDownload.download || `${current.title}.${current.format === "pdf" ? "pdf" : "webp"}`;
+  if (el.viewerDownload.dataset.busy === "1") return;
+  const originalHtml = el.viewerDownload.innerHTML;
+  el.viewerDownload.dataset.busy = "1";
+  el.viewerDownload.textContent = "下载中…";
+  try {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+  } catch (error) {
+    console.warn("下载失败，改用新窗口打开", error);
+    window.open(url, "_blank", "noopener");
+    toast("已在新窗口打开，可另存为");
+  } finally {
+    delete el.viewerDownload.dataset.busy;
+    el.viewerDownload.innerHTML = originalHtml;
+  }
+}
+
 function relayoutViewer() {
   if (!current || el.viewer.hidden) return;
   if (current.format === "pdf") {
@@ -616,17 +779,21 @@ function showStageHint() {
   }, 3200);
 }
 
-async function loadCurrent() {
+async function loadCurrent(sameScore = false) {
   if (!current) return;
   const token = ++loadSeq;
   pendingAnchor = null;
+  const keepVisible = sameScore && (!el.canvas.hidden || !el.image.hidden);
   el.pageLoading.hidden = false;
+  el.pageLoading.classList.toggle("is-overlay", keepVisible);
   el.pageLoading.textContent = "载入中…";
-  el.canvas.hidden = true;
-  el.image.hidden = true;
-  el.image.removeAttribute("src");
-  el.stage.scrollTop = 0;
-  el.stage.scrollLeft = 0;
+  if (!keepVisible) {
+    el.canvas.hidden = true;
+    el.image.hidden = true;
+    el.image.removeAttribute("src");
+    el.stage.scrollTop = 0;
+    el.stage.scrollLeft = 0;
+  }
 
   if (current.format === "pdf") {
     try {
@@ -642,31 +809,69 @@ async function loadCurrent() {
         pdfDoc = await pdfLoading.promise;
       }
       if (token !== loadSeq) return;
-      await renderPdfPage(token);
+      await renderPdfPage(token, keepVisible);
     } catch (error) {
       if (token !== loadSeq) return;
       showViewerError(error);
     }
   } else {
     const source = current.files[pageNum - 1];
-    const image = el.image;
-    image.onload = () => {
-      if (token !== loadSeq) return;
-      el.pageLoading.hidden = true;
-      image.hidden = false;
-      layoutImage();
+    const preloadNext = () => {
+      if (pageNum < current.files.length) {
+        const nextUrl = current.files[pageNum];
+        if (nextUrl && nextUrl !== preloadedImageUrl) {
+          preloadedImageUrl = nextUrl;
+          const nextImg = new Image();
+          nextImg.src = nextUrl;
+        }
+      }
     };
-    image.onerror = () => {
-      if (token !== loadSeq) return;
-      showViewerError(new Error("图片载入失败"));
-    };
-    image.src = source;
+    if (keepVisible) {
+      const loader = new Image();
+      loader.onload = () => {
+        if (token !== loadSeq) return;
+        el.image.onload = null;
+        el.image.onerror = null;
+        el.image.src = source;
+        el.image.hidden = false;
+        el.canvas.hidden = true;
+        el.pageLoading.classList.remove("is-overlay");
+        el.pageLoading.hidden = true;
+        layoutImage();
+        if (zoom <= 1.02) {
+          el.stage.scrollTop = 0;
+          el.stage.scrollLeft = 0;
+        }
+        preloadNext();
+      };
+      loader.onerror = () => {
+        if (token !== loadSeq) return;
+        showViewerError(new Error("图片没加载出来"));
+      };
+      loader.src = source;
+    } else {
+      const image = el.image;
+      image.onload = () => {
+        if (token !== loadSeq) return;
+        el.pageLoading.classList.remove("is-overlay");
+        el.pageLoading.hidden = true;
+        image.hidden = false;
+        layoutImage();
+        preloadNext();
+      };
+      image.onerror = () => {
+        if (token !== loadSeq) return;
+        showViewerError(new Error("图片没加载出来"));
+      };
+      image.src = source;
+    }
   }
 }
 
 function showViewerError(error) {
   el.pageLoading.hidden = false;
-  el.pageLoading.textContent = "预览失败，请用「下载」打开";
+  el.pageLoading.classList.toggle("is-overlay", !el.canvas.hidden || !el.image.hidden);
+  el.pageLoading.textContent = "谱面没加载出来，可以下载后查看";
   console.error(error);
 }
 
@@ -680,7 +885,7 @@ function goPage(nextPage) {
   pageNum = target;
   updatePageUi();
   setHash();
-  loadCurrent();
+  loadCurrent(true);
 }
 
 function setZoom(nextZoom, anchor) {
@@ -704,17 +909,20 @@ function setZoom(nextZoom, anchor) {
   }
 }
 
-function openViewer(id, targetPage = 1, trigger = null) {
+function openViewer(id, targetPage = 1, trigger = null, keepSetlist = false) {
   const item = state.items.find((candidate) => candidate.id === id);
   if (!item) return;
+
+  if (!keepSetlist) viewerSetlist = null;
 
   if (!current || current.id !== item.id) {
     destroyPdf();
     current = item;
+    preloadedImageUrl = "";
     zoom = 1;
     el.zoomLabel.textContent = "100%";
     pageNum = clamp(Number(targetPage) || 1, 1, totalPages(item));
-    lastFocus = trigger || document.activeElement;
+    if (trigger || !lastFocus) lastFocus = trigger || document.activeElement;
     fillInfo(item);
   } else {
     pageNum = clamp(Number(targetPage) || pageNum, 1, totalPages(item));
@@ -724,11 +932,15 @@ function openViewer(id, targetPage = 1, trigger = null) {
   el.infoToggle.setAttribute("aria-expanded", "false");
   el.viewer.hidden = false;
   document.body.classList.add("viewer-open");
+  renderViewerSetlistBar();
   updatePageUi();
   setHash();
-  loadCurrent();
+  loadCurrent(false);
   showStageHint();
-  el.viewer.querySelector(".viewer-head .icon-btn")?.focus({ preventScroll: true });
+  acquireWakeLock();
+  if (!keepSetlist) {
+    el.viewer.querySelector(".viewer-head .icon-btn")?.focus({ preventScroll: true });
+  }
 }
 
 function closeViewer() {
@@ -736,6 +948,12 @@ function closeViewer() {
   el.viewer.hidden = true;
   document.body.classList.remove("viewer-open");
   el.viewerShell.classList.remove("show-info", "chrome-hidden");
+  if (document.fullscreenElement === el.viewerShell) {
+    document.exitFullscreen?.().catch(() => {});
+  }
+  releaseWakeLock();
+  viewerSetlist = null;
+  renderViewerSetlistBar();
   if (el.stageHint) {
     el.stageHint.classList.remove("show");
     el.stageHint.hidden = true;
@@ -814,7 +1032,7 @@ function saveSetlists() {
   try {
     localStorage.setItem(SETLISTS_KEY, JSON.stringify(setlistState.items));
   } catch (error) {
-    toast("歌单保存失败，可能是浏览器存储已满");
+    toast("歌单没存上，浏览器存储可能满了");
     console.error(error);
   }
   updateSetlistCount();
@@ -852,7 +1070,7 @@ function renderSetlistIndex() {
   if (!setlists.length) {
     el.setlistsList.innerHTML = `<div class="empty-setlists">
       <h2>还没有歌单</h2>
-      <p>新建一个演出歌单，把要演的谱子按顺序收进去。</p>
+      <p>建一个演出歌单，把要演的谱按顺序排进去。</p>
       <button class="btn-dark" type="button" data-empty-new>新建歌单</button>
     </div>`;
     return;
@@ -891,9 +1109,11 @@ function renderSetlistDetail() {
   const scoreCount = sl.items.filter((item) => item.kind === "score" && state.items.some((candidate) => candidate.id === item.scoreId)).length;
   const pendingCount = sl.items.length - scoreCount;
   const actions = shared
-    ? `<button class="btn-dark" type="button" data-import-shared>导入到我的歌单</button>
+    ? `<button class="btn-dark" type="button" data-play-setlist ${scoreCount ? "" : "disabled"}>开始演谱</button>
+       <button class="btn-line" type="button" data-import-shared>导入到我的歌单</button>
        <button class="btn-line" type="button" data-print-setlist>打印</button>`
-    : `<button class="btn-dark" type="button" data-add-song>添加曲谱</button>
+    : `<button class="btn-dark" type="button" data-play-setlist ${scoreCount ? "" : "disabled"}>开始演谱</button>
+       <button class="btn-line" type="button" data-add-song>添加曲谱</button>
        <button class="btn-line" type="button" data-share-current>分享</button>
        <button class="btn-line" type="button" data-print-setlist>打印</button>
        <button class="btn-line danger" type="button" data-delete-current>删除</button>`;
@@ -911,7 +1131,7 @@ function renderSetlistDetail() {
     </div>
   </div>
   <div class="setlist-items">
-    ${sl.items.length ? sl.items.map((item, index) => setlistItemMarkup(item, index, shared)).join("") : `<div class="setlist-empty">还没有曲谱。${shared ? "" : "点「添加曲谱」从曲库选，或手动加待补谱。"}</div>`}
+    ${sl.items.length ? sl.items.map((item, index) => setlistItemMarkup(item, index, shared)).join("") : `<div class="setlist-empty">还没有曲谱。${shared ? "" : "点「添加曲谱」从曲库挑，或者手动加一首待补谱。"}</div>`}
   </div>`;
 }
 
@@ -920,10 +1140,10 @@ function setlistItemMarkup(item, index, shared) {
   const missing = item.kind === "score" && !score;
   const title = score ? score.title : (item.title || (item.kind === "pending" ? item.title : "曲谱已移除"));
   const sub = score
-    ? `${item.composer || score.composer || "未标注作者"} · ${formatLabel(score)} ${totalPages(score)}P`
+    ? `${item.composer || score.composer || "未标注歌手"} · ${formatLabel(score)} ${totalPages(score)} 页`
     : item.kind === "pending"
       ? (item.composer || "待补谱")
-      : (item.composer ? `${item.composer} · 曲谱已移除` : "曲谱已移除，可重新挂谱");
+      : (item.composer ? `${item.composer} · 曲谱已移除` : "曲谱已移除，可以重新挂谱");
   const cover = score
     ? `<span class="item-cover"><img src="${escapeHtml(score.thumb)}" alt="" loading="lazy"></span>`
     : `<span class="item-cover pending-cover" aria-hidden="true"></span>`;
@@ -931,7 +1151,9 @@ function setlistItemMarkup(item, index, shared) {
     ? `<button class="mini-btn" type="button" data-open-score="${escapeHtml(score.id)}">看谱</button>`
     : (!shared && (item.kind === "pending" || missing) ? `<button class="mini-btn" type="button" data-item-link="${index}">挂谱</button>` : "");
   const status = item.kind === "pending" ? "待补谱" : missing ? "已移除" : "";
+  const note = item.note ? `<span class="item-note">${escapeHtml(item.note)}</span>` : "";
   const edits = shared ? "" : `
+    <button class="mini-btn" type="button" data-item-note="${index}">备注</button>
     <button class="mini-btn" type="button" data-item-up="${index}" ${index === 0 ? "disabled" : ""} aria-label="上移">↑</button>
     <button class="mini-btn" type="button" data-item-down="${index}" ${index === (currentSetlist()?.items.length || 1) - 1 ? "disabled" : ""} aria-label="下移">↓</button>
     <button class="mini-btn danger" type="button" data-item-remove="${index}">移除</button>`;
@@ -941,6 +1163,7 @@ function setlistItemMarkup(item, index, shared) {
     <span class="item-info">
       <button class="item-title" type="button" data-open-it="${index}" ${!score ? "disabled" : ""}>${escapeHtml(title)}${status ? `<span class="item-status">${status}</span>` : ""}</button>
       <span class="item-sub">${escapeHtml(sub)}</span>
+      ${note}
     </span>
     <span class="item-actions">${open}${edits}</span>
   </div>`;
@@ -990,6 +1213,7 @@ function addScoreToSetlist(sl, scoreId, linkIndex = null) {
   const newItem = { kind: "score", scoreId, title: score.title, itemId: uid("i") };
   if (linkIndex !== null && sl.items[linkIndex]) {
     if (sl.items[linkIndex].composer) newItem.composer = sl.items[linkIndex].composer;
+    if (sl.items[linkIndex].note) newItem.note = sl.items[linkIndex].note;
     sl.items[linkIndex] = newItem;
     touchSetlist(sl);
     saveSetlists();
@@ -1010,6 +1234,7 @@ function addScoreToSetlist(sl, scoreId, linkIndex = null) {
   );
   if (pendingIndex >= 0) {
     if (sl.items[pendingIndex].composer) newItem.composer = sl.items[pendingIndex].composer;
+    if (sl.items[pendingIndex].note) newItem.note = sl.items[pendingIndex].note;
     sl.items[pendingIndex] = newItem;
     toast(`已填上待补谱「${score.title}」`);
   } else {
@@ -1075,7 +1300,7 @@ function openSongPicker(linkIndex = null) {
   if (!sl || setlistState.shared) return;
   setlistState.linkIndex = linkIndex;
   setlistState.pickerTab = "library";
-  el.pickerSearch.value = "";
+  el.pickerSearch.value = (linkIndex !== null && sl.items[linkIndex]?.title) ? sl.items[linkIndex].title : "";
   el.pendingForm.hidden = true;
   el.pendingForm.reset();
   el.pickerResults.hidden = false;
@@ -1110,7 +1335,7 @@ function renderPickerResults() {
   const existing = new Set((sl?.items || []).filter((item) => item.kind === "score").map((item) => item.scoreId));
   const matches = pickerMatches(el.pickerSearch.value.trim());
   if (!matches.length) {
-    el.pickerResults.innerHTML = `<div class="picker-empty">没有找到，换个片段试试。</div>`;
+    el.pickerResults.innerHTML = `<div class="picker-empty">没搜到，换个关键词试试。</div>`;
     return;
   }
   el.pickerResults.innerHTML = matches.map((item) => {
@@ -1119,7 +1344,7 @@ function renderPickerResults() {
       <span class="item-cover"><img src="${escapeHtml(item.thumb)}" alt="" loading="lazy"></span>
       <span class="item-info">
         <span class="item-title">${escapeHtml(item.title)}</span>
-        <span class="item-sub">${escapeHtml(item.composer || "未标注作者")} · ${formatLabel(item)} ${totalPages(item)}P</span>
+        <span class="item-sub">${escapeHtml(item.composer || "未标注歌手")} · ${formatLabel(item)} ${totalPages(item)} 页</span>
       </span>
       <button class="mini-btn" type="button" data-picker-add="${escapeHtml(item.id)}" ${added && setlistState.linkIndex === null ? "disabled" : ""}>${added && setlistState.linkIndex === null ? "已在" : "加入"}</button>
     </div>`;
@@ -1145,9 +1370,13 @@ function encodeSetlist(sl) {
     n: sl.name,
     d: sl.date || "",
     s: sl.venue || "",
-    i: sl.items.map((item) => item.kind === "score"
-      ? { k: "s", id: item.scoreId, c: item.composer || "", t: item.title || "" }
-      : { k: "p", t: item.title, c: item.composer || "" }),
+    i: sl.items.map((item) => {
+      const base = item.kind === "score"
+        ? { k: "s", id: item.scoreId, c: item.composer || "", t: item.title || "" }
+        : { k: "p", t: item.title, c: item.composer || "" };
+      if (item.note) base.m = item.note;
+      return base;
+    }),
   };
   const base64 = btoa(unescape(encodeURIComponent(JSON.stringify(payload))))
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
@@ -1168,8 +1397,8 @@ function decodeSetlist(hash) {
       date: payload.d || "",
       venue: payload.s || "",
       items: payload.i.map((item) => item.k === "s"
-        ? { kind: "score", scoreId: item.id, composer: item.c || "", title: item.t || "", itemId: uid("i") }
-        : { kind: "pending", title: item.t || "", composer: item.c || "", itemId: uid("i") }),
+        ? { kind: "score", scoreId: item.id, composer: item.c || "", title: item.t || "", note: item.m || "", itemId: uid("i") }
+        : { kind: "pending", title: item.t || "", composer: item.c || "", note: item.m || "", itemId: uid("i") }),
       shared: true,
       updatedAt: new Date().toISOString(),
     };
@@ -1284,11 +1513,30 @@ function uploadPath(file) {
 
 function addUploadFiles(fileList) {
   const incoming = [...fileList];
-  const supported = incoming.filter((file) => UPLOAD_EXTS.includes(`.${file.name.split(".").pop().toLowerCase()}`));
-  uploadState.files.push(...supported);
+  const existingKeys = new Set(uploadState.files.map((file) => `${uploadPath(file)}:${file.size}`));
+  let added = 0;
+  let dupes = 0;
+  let unsupported = 0;
+  for (const file of incoming) {
+    const ext = `.${file.name.split(".").pop().toLowerCase()}`;
+    if (!UPLOAD_EXTS.includes(ext)) {
+      unsupported += 1;
+      continue;
+    }
+    const key = `${uploadPath(file)}:${file.size}`;
+    if (existingKeys.has(key)) {
+      dupes += 1;
+      continue;
+    }
+    existingKeys.add(key);
+    uploadState.files.push(file);
+    added += 1;
+  }
   renderUploadList();
-  const skipped = incoming.length - supported.length;
-  setUploadStatus(skipped ? `已选择 ${supported.length} 个，跳过 ${skipped} 个不支持的文件` : `已选择 ${supported.length} 个文件`);
+  const notes = [];
+  if (unsupported) notes.push(`跳过 ${unsupported} 个不支持的文件`);
+  if (dupes) notes.push(`忽略 ${dupes} 个重复文件`);
+  setUploadStatus(notes.length ? `已添加 ${added} 个（${notes.join("，")}）` : `已选择 ${added} 个文件`);
 }
 
 function fileToBase64(file) {
@@ -1344,7 +1592,7 @@ async function saveUploadToken() {
   } catch (error) {
     el.uploadSetupStatus.textContent = error.status === 401
       ? "token 无效或已过期"
-      : `验证失败：${error.message}（确认 token 只选了此仓库，且有 Contents 读写权限）`;
+      : `验证失败：${error.message}（确认 token 限定了 beike-music，且有 Contents 读写权限）`;
     el.uploadSetupStatus.className = "upload-status error";
   } finally {
     el.uploadSaveToken.disabled = false;
@@ -1368,7 +1616,7 @@ async function uploadNow() {
   uploadState.busy = true;
   el.uploadCommit.disabled = true;
   el.uploadCommit.textContent = "上传中…";
-  setUploadStatus(`读取 ${GH_BRANCH} 分支…`);
+  setUploadStatus("正在读取仓库…");
 
   try {
     const entries = new Map();
@@ -1417,14 +1665,14 @@ async function uploadNow() {
     uploadState.files = [];
     renderUploadList();
     setUploadStatus(
-      `已提交 ${files.length} 个文件。Actions 正在入库，1–2 分钟后刷新。<a href="https://github.com/${GH_OWNER}/${GH_REPO}/actions/workflows/ingest.yml" target="_blank" rel="noopener">查看 Actions</a>`,
+      `已提交 ${files.length} 个文件，一两分钟后自动上线。<a href="https://github.com/${GH_OWNER}/${GH_REPO}/actions/workflows/ingest.yml" target="_blank" rel="noopener">查看进度</a>`,
       "ok",
       true,
     );
-    toast("已提交，等待自动入库");
+    toast("已提交，稍等片刻");
   } catch (error) {
     setUploadStatus(
-      `上传失败：${error.message}${error.status === 401 || error.status === 403 ? "（检查 token 是否有 Contents 读写权限）" : ""}`,
+      `上传失败：${error.message}${error.status === 401 || error.status === 403 ? "（看看 token 有没有 Contents 读写权限）" : ""}`,
       "error",
     );
   } finally {
@@ -1476,9 +1724,7 @@ function bindEvents() {
     openUploadModal();
   });
 
-  el.uploadSaveToken.addEventListener("click", saveUploadToken);
-  el.uploadToken.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter") return;
+  el.uploadSetup.addEventListener("submit", (event) => {
     event.preventDefault();
     saveUploadToken();
   });
@@ -1548,8 +1794,14 @@ function bindEvents() {
     if (!button) return;
     const sl = currentSetlist();
     if (!sl) return;
+    const hadLink = setlistState.linkIndex !== null;
     const added = addScoreToSetlist(sl, button.dataset.pickerAdd, setlistState.linkIndex);
     if (added) setlistState.linkIndex = null;
+    if (added && hadLink) {
+      hideModal(el.songPicker);
+      renderSetlistDetail();
+      return;
+    }
     renderPickerResults();
     renderSetlistDetail();
   });
@@ -1660,16 +1912,45 @@ function bindEvents() {
       toast("已导入到我的歌单");
       return;
     }
+    const playSetlist = event.target.closest("[data-play-setlist]");
+    if (playSetlist) {
+      const sl = currentSetlist();
+      const built = buildViewerSetlist(sl);
+      if (built) {
+        viewerSetlist = built;
+        openViewer(built.items[built.pos].scoreId, 1, playSetlist, true);
+      }
+      return;
+    }
     const openScore = event.target.closest("[data-open-score]");
     if (openScore) {
-      openViewer(openScore.dataset.openScore, 1, openScore);
+      const sl = currentSetlist();
+      viewerSetlist = buildViewerSetlist(sl, openScore.dataset.openScore);
+      openViewer(openScore.dataset.openScore, 1, openScore, Boolean(viewerSetlist));
       return;
     }
     const openIt = event.target.closest("[data-open-it]");
     if (openIt) {
       const sl = currentSetlist();
       const item = sl && sl.items[Number(openIt.dataset.openIt)];
-      if (item && item.kind === "score") openViewer(item.scoreId, 1, openIt);
+      if (item && item.kind === "score") {
+        viewerSetlist = buildViewerSetlist(sl, item.scoreId);
+        openViewer(item.scoreId, 1, openIt, Boolean(viewerSetlist));
+      }
+      return;
+    }
+    const editNote = event.target.closest("[data-item-note]");
+    if (editNote) {
+      const sl = currentSetlist();
+      const index = Number(editNote.dataset.itemNote);
+      const item = sl && sl.items[index];
+      if (!sl || !item || setlistState.shared) return;
+      const next = window.prompt("演出备注（例如：变调夹3品 / 降半音 / 76 BPM，留空清除）：", item.note || "");
+      if (next === null) return;
+      item.note = next.trim();
+      touchSetlist(sl);
+      saveSetlists();
+      renderSetlistDetail();
       return;
     }
     const up = event.target.closest("[data-item-up]");
@@ -1741,6 +2022,16 @@ function bindEvents() {
     renderResults();
   });
 
+  if (el.instFilter) {
+    el.instFilter.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-inst]");
+      if (!button) return;
+      state.instrument = button.dataset.inst;
+      setInstButtons();
+      applyFilters();
+    });
+  }
+
   el.results.addEventListener("click", (event) => {
     const card = event.target.closest(".work-card[data-id]");
     if (card) {
@@ -1752,8 +2043,10 @@ function bindEvents() {
       el.search.value = "";
       state.query = "";
       state.sort = "relevance";
+      state.instrument = "all";
       el.sort.value = "relevance";
       el.clearSearch.hidden = true;
+      setInstButtons();
       applyFilters();
       el.search.focus();
     }
@@ -1775,6 +2068,46 @@ function bindEvents() {
   el.zoomIn.addEventListener("click", () => setZoom(zoom + 0.2));
   el.zoomOut.addEventListener("click", () => setZoom(zoom - 0.2));
   el.zoomLabel.addEventListener("click", () => setZoom(1));
+  el.zoomFit?.addEventListener("click", toggleFitWidth);
+  el.viewerDownload.addEventListener("click", downloadCurrentScore);
+  el.setlistPrev?.addEventListener("click", () => stepViewerSetlist(-1));
+  el.setlistNext?.addEventListener("click", () => stepViewerSetlist(1));
+
+  el.infoTags.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-tag]");
+    if (!btn) return;
+    const tag = btn.dataset.tag;
+    closeViewer();
+    setAppView("library");
+    el.search.value = tag;
+    state.query = tag;
+    state.sort = "relevance";
+    el.sort.value = "relevance";
+    el.clearSearch.hidden = false;
+    applyFilters();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+
+  if (el.viewerFullscreen) {
+    if (!document.fullscreenEnabled) {
+      el.viewerFullscreen.hidden = true;
+    } else {
+      el.viewerFullscreen.addEventListener("click", () => {
+        if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+        else el.viewerShell.requestFullscreen?.().catch(() => {});
+      });
+      document.addEventListener("fullscreenchange", () => {
+        el.viewerFullscreen.textContent = document.fullscreenElement === el.viewerShell ? "退出全屏" : "全屏";
+        window.setTimeout(relayoutViewer, 80);
+      });
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !el.viewer.hidden) {
+      acquireWakeLock();
+    }
+  });
 
   /* 触屏手势：单指左右滑翻页、双指缩放、双击放大/复位、轻点隐藏/显示工具栏 */
   let touchStart = null;
@@ -1967,12 +2300,28 @@ function bindEvents() {
     } else if (!typing && event.key === "ArrowRight") {
       event.preventDefault();
       goPage(pageNum + 1);
+    } else if (!typing && (event.key === " " || event.key === "PageDown" || event.key === "PageUp")) {
+      event.preventDefault();
+      const prev = event.key === "PageUp" || (event.key === " " && event.shiftKey);
+      goPage(prev ? pageNum - 1 : pageNum + 1);
     } else if (!typing && (event.key === "+" || event.key === "=")) {
       event.preventDefault();
       setZoom(zoom + 0.2);
     } else if (!typing && event.key === "-") {
       event.preventDefault();
       setZoom(zoom - 0.2);
+    } else if (!typing && event.key === "0") {
+      event.preventDefault();
+      setZoom(1);
+    } else if (!typing && (event.key === "f" || event.key === "F")) {
+      event.preventDefault();
+      toggleFitWidth();
+    } else if (!typing && event.key === "[" && viewerSetlist) {
+      event.preventDefault();
+      stepViewerSetlist(-1);
+    } else if (!typing && event.key === "]" && viewerSetlist) {
+      event.preventDefault();
+      stepViewerSetlist(1);
     } else if (event.key === "Tab") {
       const focusables = [...el.viewer.querySelectorAll("a[href], button:not([disabled]), input, select, [tabindex]:not([tabindex='-1'])")]
         .filter((node) => node.offsetParent !== null);
@@ -2014,10 +2363,9 @@ function bindEvents() {
 function showFatalError(error) {
   el.results.setAttribute("aria-busy", "false");
   el.results.innerHTML = `<div class="state">
-    <p class="state-code">LOAD_ERROR</p>
-    <h2>曲谱索引没载入成功</h2>
+    <h2>曲谱库没加载出来</h2>
     <p>${escapeHtml(error?.message || String(error))}</p>
-    <p>本地预览请在项目目录运行 <code>python -m http.server 8000</code>，再打开 <code>http://localhost:8000</code>。直接双击 index.html 会被浏览器拦下。</p>
+    <p>刷新一下试试。本地预览要先在项目目录运行 <code>python -m http.server 8000</code>，再打开 <code>http://localhost:8000</code>；直接双击 index.html 会被浏览器拦下。</p>
   </div>`;
   el.statCount.textContent = "—";
   console.error(error);
@@ -2040,7 +2388,7 @@ async function loadLibrary() {
     }));
   } catch (error) {
     console.error("大曲库加载失败", error);
-    toast("大曲库暂时没加载上，只显示站内上传的谱");
+    toast("曲谱库没加载上，先显示站内上传的谱");
     return [];
   }
 }
@@ -2056,6 +2404,7 @@ async function init() {
     const data = await response.json();
     const library = await loadLibrary();
     state.items = [...(data.items || []), ...library].map(prepareItem);
+    state.defaultSorted = state.items.slice().sort((a, b) => collator.compare(a.title, b.title));
 
     applyFilters();
 
@@ -2067,7 +2416,7 @@ async function init() {
     } else {
       if (sharedHash) toast("分享链接无效");
       seedSetlistIfNeeded();
-      setAppView(setlistState.items.length ? "setlists" : "library");
+      setAppView("library");
     }
 
     const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
