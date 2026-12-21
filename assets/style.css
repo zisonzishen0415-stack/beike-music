@@ -809,6 +809,13 @@ body.modal-open { overflow: hidden; }
   background: var(--stage);
   text-align: center;
   scrollbar-color: #5a5046 transparent;
+  /* 允许原生平移/滚动，浏览器自身的双指缩放交给页面 JS 处理 */
+  touch-action: pan-x pan-y;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 #pdf-canvas {
   display: block;
@@ -967,6 +974,34 @@ body.modal-open { overflow: hidden; }
   cursor: pointer;
 }
 .zoom-reset:hover { color: var(--accent); }
+
+/* 平板 / 触屏阅读：轻点画面隐藏上下工具栏，进入沉浸阅读 */
+.viewer-shell.chrome-hidden { grid-template-rows: minmax(0, 1fr); }
+.viewer-shell.chrome-hidden .viewer-head,
+.viewer-shell.chrome-hidden .page-strip,
+.viewer-shell.chrome-hidden .viewer-foot { display: none; }
+
+.stage-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 78px;
+  z-index: 6;
+  max-width: calc(100% - 32px);
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(20, 18, 16, 0.78);
+  color: #fff7ec;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 6px);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+.stage-hint.show { opacity: 1; transform: translate(-50%, 0); }
 
 /* ---------- view tabs / setlists ---------- */
 
@@ -1577,20 +1612,74 @@ body.app-setlists .searchbar { display: none; }
   .results.grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
-@media (max-width: 860px) {
+/* 平板（含 iPad 横屏 1024 宽及更宽的触屏平板）：阅读器全屏铺满，信息栏改为覆盖式抽屉，不挤占谱面 */
+@media (max-width: 1024px), (pointer: coarse) {
+  .viewer { padding: 0; }
+  .viewer-shell {
+    width: 100%;
+    height: 100dvh;
+    border: 0;
+    border-radius: 0;
+  }
   .viewer-body {
-    grid-template-columns: 1fr;
-    grid-template-rows: minmax(0, 1fr) auto;
-    overflow: auto;
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
   }
-  .viewer-stage { min-height: 0; max-height: none; height: 100%; }
+  .viewer-stage { min-height: 0; height: 100%; }
   .viewer-info {
-    display: none;
-    border-left: 0;
-    border-top: 1px solid var(--line);
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 5;
+    width: min(320px, 86vw);
+    border-top: 0;
+    border-left: 1px solid var(--line);
+    box-shadow: -20px 0 46px -24px rgba(0, 0, 0, 0.5);
+    transform: translateX(103%);
+    visibility: hidden;
+    transition: transform 0.2s ease, visibility 0.2s;
   }
-  .viewer-shell.show-info .viewer-info { display: block; }
+  .viewer-shell.show-info .viewer-info {
+    transform: none;
+    visibility: visible;
+  }
   .info-toggle { display: inline-flex; }
+}
+
+/* 触屏设备把阅读器控件放大到手指好点的尺寸 */
+@media (pointer: coarse) {
+  .viewer-head { padding: 12px 14px; align-items: center; gap: 12px; }
+  .viewer-kicker { font-size: 9.5px; }
+  .viewer-actions { gap: 8px; }
+  .viewer-actions .btn { padding: 9px 11px; font-size: 10px; }
+  .viewer-actions .btn svg { width: 16px; height: 16px; }
+  .icon-btn { width: 42px; height: 42px; }
+  .viewer-stage { padding: 12px; }
+  .viewer-info { padding: 18px 18px 28px; }
+  .viewer-info dl { font-size: 13px; gap: 11px 14px; }
+  .viewer-info dt { font-size: 10px; }
+  .viewer-info dd.source { font-size: 11px; }
+  .info-tags span { padding: 4px 8px; font-size: 11px; }
+  .page-strip { padding: 8px 12px; gap: 6px; }
+  .page-strip button { flex: 0 0 36px; height: 36px; font-size: 12.5px; border-radius: 6px; }
+  .viewer-foot { padding: 8px 10px; gap: 12px; }
+  .page-nav-btn { width: 42px; height: 38px; font-size: 15px; border-radius: 6px; }
+  .page-indicator { font-size: 12px; gap: 8px; }
+  #page-input { width: 50px; padding: 6px 3px; font-size: 13px; border-radius: 6px; }
+  .zoom { right: 10px; gap: 6px; font-size: 11px; }
+  .zoom-reset { padding: 6px 8px; }
+}
+
+@media (pointer: coarse) and (min-width: 761px) {
+  .viewer-actions .btn { padding: 10px 13px; font-size: 11px; }
+  .icon-btn { width: 44px; height: 44px; }
+  .page-strip button { flex: 0 0 38px; height: 38px; font-size: 13px; }
+  .page-nav-btn { width: 46px; height: 42px; font-size: 17px; }
+  #page-input { width: 56px; padding: 7px 4px; font-size: 14px; }
+  .zoom { font-size: 12px; gap: 8px; }
 }
 
 @media (max-width: 820px) {

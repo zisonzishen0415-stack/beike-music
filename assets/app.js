@@ -35,6 +35,7 @@ const el = {
   viewerCopy: document.getElementById("viewer-copy"),
   infoToggle: document.getElementById("info-toggle"),
   stage: document.getElementById("viewer-stage"),
+  stageHint: document.getElementById("stage-hint"),
   canvas: document.getElementById("pdf-canvas"),
   image: document.getElementById("image-page"),
   pageLoading: document.getElementById("page-loading"),
@@ -99,7 +100,12 @@ let pageNum = 1;
 let zoom = 1;
 let imageBaseWidth = 0;
 let loadSeq = 0;
+let renderSeq = 0;
+let pdfPageSize = { w: 0, h: 0 };
+let pendingAnchor = null;
+let hintTimer = 0;
 let lastFocus = null;
+const coarsePointer = window.matchMedia("(pointer: coarse)");
 
 /* ---------- utilities ---------- */
 
@@ -361,6 +367,9 @@ function clearHash() {
 }
 
 function destroyPdf() {
+  renderSeq += 1;
+  pendingAnchor = null;
+  pdfPageSize = { w: 0, h: 0 };
   if (renderTask) {
     try { renderTask.cancel(); } catch { /* already finished */ }
     renderTask = null;
@@ -435,22 +444,34 @@ function stageInnerSize() {
   const style = getComputedStyle(el.stage);
   const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
   const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+  // 量可用尺寸时临时隐藏滚动条，避免放大/缩小时滚动条占位让整页适配忽大忽小
+  const prevOverflow = el.stage.style.overflow;
+  el.stage.style.overflow = "hidden";
+  const width = el.stage.clientWidth;
+  const height = el.stage.clientHeight;
+  el.stage.style.overflow = prevOverflow;
   return {
-    width: Math.max(160, el.stage.clientWidth - padX),
-    height: Math.max(160, el.stage.clientHeight - padY),
+    width: Math.max(160, width - padX),
+    height: Math.max(160, height - padY),
   };
 }
 
 async function renderPdfPage(token) {
   if (!pdfDoc) return;
+  const seq = ++renderSeq;
   const page = await pdfDoc.getPage(pageNum);
-  if (token !== loadSeq) return;
+  if (token !== loadSeq || seq !== renderSeq) return;
 
   const baseViewport = page.getViewport({ scale: 1 });
+  pdfPageSize = { w: baseViewport.width, h: baseViewport.height };
   const inner = stageInnerSize();
   const fitScale = Math.min(inner.width / baseViewport.width, inner.height / baseViewport.height);
   const scale = fitScale * zoom;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = Math.max(1, Math.floor(baseViewport.width * scale));
+  const cssH = Math.max(1, Math.floor(baseViewport.height * scale));
+  // 平板高分屏按设备像素渲染保清晰；同时限制单页总像素，避免放大后 canvas 超出移动端内存
+  const pixelBudget = 12_000_000;
+  const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2.5, Math.sqrt(pixelBudget / (cssW * cssH))));
   const viewport = page.getViewport({ scale: scale * dpr });
 
   el.canvas.width = Math.max(1, Math.floor(viewport.width));
@@ -469,9 +490,10 @@ async function renderPdfPage(token) {
     if (error?.name === "RenderingCancelledException") return;
     throw error;
   }
-  if (token !== loadSeq) return;
+  if (token !== loadSeq || seq !== renderSeq) return;
   el.canvas.hidden = false;
   el.pageLoading.hidden = true;
+  consumePendingAnchor();
 }
 
 function layoutImage() {
@@ -487,14 +509,124 @@ function layoutImage() {
   el.image.style.height = "auto";
 }
 
+/* 缩放 / 平移时保持屏幕上的锚点不动（平板双指缩放、双击放大、按钮缩放、桌面双击都走这里） */
+
+function activeNode() {
+  if (!current) return null;
+  return current.format === "pdf" ? el.canvas : el.image;
+}
+
+function captureAnchorAt(clientX, clientY) {
+  const node = activeNode();
+  if (!node || node.hidden) return null;
+  const r = node.getBoundingClientRect();
+  const s = el.stage.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return null;
+  return {
+    px: clamp((clientX - r.left) / r.width, 0, 1),
+    py: clamp((clientY - r.top) / r.height, 0, 1),
+    vx: clientX - s.left,
+    vy: clientY - s.top,
+  };
+}
+
+function viewportCenterAnchor() {
+  const s = el.stage.getBoundingClientRect();
+  return captureAnchorAt(s.left + s.width / 2, s.top + s.height / 2);
+}
+
+function applyAnchor(anchor) {
+  if (!anchor) return;
+  const node = activeNode();
+  if (!node || node.hidden) return;
+  // 滚动条出现会改变居中位置，迭代两次让锚点落回原位
+  for (let i = 0; i < 2; i += 1) {
+    const r = node.getBoundingClientRect();
+    const s = el.stage.getBoundingClientRect();
+    const dx = (r.left + anchor.px * r.width) - (s.left + anchor.vx);
+    const dy = (r.top + anchor.py * r.height) - (s.top + anchor.vy);
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) break;
+    el.stage.scrollLeft += dx;
+    el.stage.scrollTop += dy;
+  }
+}
+
+function consumePendingAnchor() {
+  if (!pendingAnchor) return;
+  const anchor = pendingAnchor;
+  pendingAnchor = null;
+  applyAnchor(anchor);
+}
+
+function fitWidthZoom() {
+  if (!current) return 1;
+  const inner = stageInnerSize();
+  if (current.format === "pdf") {
+    if (!pdfPageSize.w) return 1;
+    const fitScale = Math.min(inner.width / pdfPageSize.w, inner.height / pdfPageSize.h);
+    return clamp(inner.width / pdfPageSize.w / fitScale, ZOOM_MIN, ZOOM_MAX);
+  }
+  const nw = el.image.naturalWidth;
+  const nh = el.image.naturalHeight;
+  if (!nw || !nh) return 1;
+  const base = Math.min(nw, inner.width, inner.height * nw / nh);
+  return clamp(Math.min(nw, inner.width) / base, ZOOM_MIN, ZOOM_MAX);
+}
+
+function toggleZoomAt(clientX, clientY) {
+  const anchor = captureAnchorAt(clientX, clientY);
+  if (zoom > 1.05) {
+    setZoom(1, anchor);
+    return;
+  }
+  // 整页 → 适合宽度（接近宽度时改为放大到 2 倍）
+  const widthZoom = fitWidthZoom();
+  const target = widthZoom > 1.15 ? Math.min(widthZoom, 2.6) : 2;
+  setZoom(target, anchor);
+}
+
+function relayoutViewer() {
+  if (!current || el.viewer.hidden) return;
+  if (current.format === "pdf") {
+    if (pdfDoc) renderPdfPage(loadSeq).catch(showViewerError);
+  } else if (el.image.naturalWidth) {
+    layoutImage();
+  }
+}
+
+function setChromeHidden(hidden) {
+  const shell = el.viewerShell;
+  if (hidden === shell.classList.contains("chrome-hidden")) return;
+  shell.classList.toggle("chrome-hidden", hidden);
+  if (hidden && el.stageHint) {
+    el.stageHint.classList.remove("show");
+    el.stageHint.hidden = true;
+  }
+  window.setTimeout(relayoutViewer, 60);
+}
+
+function showStageHint() {
+  if (!el.stageHint || !coarsePointer.matches) return;
+  el.stageHint.hidden = false;
+  requestAnimationFrame(() => el.stageHint.classList.add("show"));
+  window.clearTimeout(hintTimer);
+  hintTimer = window.setTimeout(() => {
+    el.stageHint.classList.remove("show");
+    window.setTimeout(() => { el.stageHint.hidden = true; }, 350);
+  }, 3200);
+}
+
 async function loadCurrent() {
   if (!current) return;
   const token = ++loadSeq;
+  pendingAnchor = null;
   el.pageLoading.hidden = false;
   el.pageLoading.textContent = "载入中…";
   el.canvas.hidden = true;
   el.image.hidden = true;
   el.image.removeAttribute("src");
+  el.stage.scrollTop = 0;
+  el.stage.scrollLeft = 0;
 
   if (current.format === "pdf") {
     try {
@@ -551,14 +683,24 @@ function goPage(nextPage) {
   loadCurrent();
 }
 
-function setZoom(nextZoom) {
-  zoom = clamp(Math.round(nextZoom * 100) / 100, ZOOM_MIN, ZOOM_MAX);
-  updatePageUi();
+function setZoom(nextZoom, anchor) {
+  const target = clamp(Math.round(nextZoom * 100) / 100, ZOOM_MIN, ZOOM_MAX);
+  if (Math.abs(target - zoom) < 0.001) {
+    el.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    return;
+  }
+  const keep = anchor === undefined ? viewportCenterAnchor() : anchor;
+  zoom = target;
+  el.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
   if (!current) return;
+  pendingAnchor = keep;
   if (current.format === "pdf") {
-    renderPdfPage(loadSeq).catch(showViewerError);
-  } else {
+    if (pdfDoc) renderPdfPage(loadSeq).catch(showViewerError);
+  } else if (el.image.naturalWidth) {
     layoutImage();
+    consumePendingAnchor();
+  } else {
+    pendingAnchor = null;
   }
 }
 
@@ -570,6 +712,7 @@ function openViewer(id, targetPage = 1, trigger = null) {
     destroyPdf();
     current = item;
     zoom = 1;
+    el.zoomLabel.textContent = "100%";
     pageNum = clamp(Number(targetPage) || 1, 1, totalPages(item));
     lastFocus = trigger || document.activeElement;
     fillInfo(item);
@@ -577,13 +720,14 @@ function openViewer(id, targetPage = 1, trigger = null) {
     pageNum = clamp(Number(targetPage) || pageNum, 1, totalPages(item));
   }
 
-  el.viewerShell.classList.remove("show-info");
+  el.viewerShell.classList.remove("show-info", "chrome-hidden");
   el.infoToggle.setAttribute("aria-expanded", "false");
   el.viewer.hidden = false;
   document.body.classList.add("viewer-open");
   updatePageUi();
   setHash();
   loadCurrent();
+  showStageHint();
   el.viewer.querySelector(".viewer-head .icon-btn")?.focus({ preventScroll: true });
 }
 
@@ -591,7 +735,12 @@ function closeViewer() {
   if (el.viewer.hidden) return;
   el.viewer.hidden = true;
   document.body.classList.remove("viewer-open");
-  el.viewerShell.classList.remove("show-info");
+  el.viewerShell.classList.remove("show-info", "chrome-hidden");
+  if (el.stageHint) {
+    el.stageHint.classList.remove("show");
+    el.stageHint.hidden = true;
+  }
+  window.clearTimeout(hintTimer);
   clearHash();
   destroyPdf();
   current = null;
@@ -1617,11 +1766,7 @@ function bindEvents() {
   el.infoToggle.addEventListener("click", () => {
     const shown = el.viewerShell.classList.toggle("show-info");
     el.infoToggle.setAttribute("aria-expanded", String(shown));
-    window.setTimeout(() => {
-      if (!current) return;
-      if (current.format === "pdf") renderPdfPage(loadSeq).catch(showViewerError);
-      else layoutImage();
-    }, 120);
+    window.setTimeout(relayoutViewer, 120);
   });
 
   el.prevPage.addEventListener("click", () => goPage(pageNum - 1));
@@ -1630,6 +1775,139 @@ function bindEvents() {
   el.zoomIn.addEventListener("click", () => setZoom(zoom + 0.2));
   el.zoomOut.addEventListener("click", () => setZoom(zoom - 0.2));
   el.zoomLabel.addEventListener("click", () => setZoom(1));
+
+  /* 触屏手势：单指左右滑翻页、双指缩放、双击放大/复位、轻点隐藏/显示工具栏 */
+  let touchStart = null;
+  let pinch = null;
+  let lastTouchAt = 0;
+  let lastTap = null;
+  let tapTimer = 0;
+
+  const twoTouchMid = (touches) => ({
+    x: (touches[0].clientX + touches[1].clientX) / 2,
+    y: (touches[0].clientY + touches[1].clientY) / 2,
+    dist: Math.hypot(
+      touches[0].clientX - touches[1].clientX,
+      touches[0].clientY - touches[1].clientY
+    ),
+  });
+
+  const endPinch = (commit) => {
+    if (!pinch) return;
+    const p = pinch;
+    pinch = null;
+    p.node.style.transform = "";
+    p.node.style.transformOrigin = "";
+    const target = clamp(Math.round(p.startZoom * p.ratio * 100) / 100, ZOOM_MIN, ZOOM_MAX);
+    if (commit && Math.abs(p.ratio - 1) > 0.02) {
+      setZoom(target, captureAnchorAt(p.midX, p.midY));
+    } else {
+      el.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    }
+  };
+
+  const handleStageTap = (clientX, clientY) => {
+    const now = Date.now();
+    if (lastTap && now - lastTap.at < 320 && Math.hypot(clientX - lastTap.x, clientY - lastTap.y) < 40) {
+      window.clearTimeout(tapTimer);
+      lastTap = null;
+      toggleZoomAt(clientX, clientY);
+      return;
+    }
+    lastTap = { x: clientX, y: clientY, at: now };
+    window.clearTimeout(tapTimer);
+    tapTimer = window.setTimeout(() => {
+      lastTap = null;
+      // 信息抽屉开着时，轻点谱面先收起抽屉
+      if (el.viewerShell.classList.contains("show-info")) {
+        el.viewerShell.classList.remove("show-info");
+        el.infoToggle.setAttribute("aria-expanded", "false");
+        return;
+      }
+      setChromeHidden(!el.viewerShell.classList.contains("chrome-hidden"));
+    }, 280);
+  };
+
+  el.stage.addEventListener("touchstart", (event) => {
+    if (el.viewer.hidden) return;
+    lastTouchAt = Date.now();
+    if (event.touches.length >= 2) {
+      const node = activeNode();
+      if (!node || node.hidden) return;
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) return;
+      const mid = twoTouchMid(event.touches);
+      pinch = {
+        startDist: Math.max(mid.dist, 10),
+        startZoom: zoom,
+        ratio: 1,
+        midX: mid.x,
+        midY: mid.y,
+        node,
+        originX: clamp((mid.x - rect.left) / rect.width, 0, 1),
+        originY: clamp((mid.y - rect.top) / rect.height, 0, 1),
+      };
+      touchStart = null;
+    } else if (event.touches.length === 1 && !pinch) {
+      const t = event.touches[0];
+      touchStart = { x: t.clientX, y: t.clientY, at: Date.now(), moved: false };
+    }
+  }, { passive: true });
+
+  el.stage.addEventListener("touchmove", (event) => {
+    lastTouchAt = Date.now();
+    if (pinch && event.touches.length >= 2) {
+      event.preventDefault();
+      const mid = twoTouchMid(event.touches);
+      const ratio = clamp(mid.dist / pinch.startDist, ZOOM_MIN / pinch.startZoom, ZOOM_MAX / pinch.startZoom);
+      pinch.ratio = ratio;
+      pinch.midX = mid.x;
+      pinch.midY = mid.y;
+      pinch.node.style.transformOrigin = `${pinch.originX * 100}% ${pinch.originY * 100}%`;
+      pinch.node.style.transform = `scale(${ratio})`;
+      el.zoomLabel.textContent = `${Math.round(pinch.startZoom * ratio * 100)}%`;
+      return;
+    }
+    if (touchStart && event.touches.length === 1) {
+      const t = event.touches[0];
+      if (Math.hypot(t.clientX - touchStart.x, t.clientY - touchStart.y) > 12) touchStart.moved = true;
+    }
+  }, { passive: false });
+
+  el.stage.addEventListener("touchend", (event) => {
+    lastTouchAt = Date.now();
+    if (pinch) {
+      if (event.touches.length < 2) endPinch(true);
+      return;
+    }
+    if (event.touches.length > 0 || !touchStart) return;
+    const t = event.changedTouches[0];
+    const start = touchStart;
+    touchStart = null;
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    const dt = Date.now() - start.at;
+    if (!start.moved && dt < 350) {
+      handleStageTap(t.clientX, t.clientY);
+      return;
+    }
+    if (zoom <= 1.02 && dt < 900 &&
+        Math.abs(dx) > Math.max(56, el.stage.clientWidth * 0.1) &&
+        Math.abs(dx) > Math.abs(dy) * 1.4 && Math.abs(dy) < 80) {
+      goPage(dx < 0 ? pageNum + 1 : pageNum - 1);
+    }
+  }, { passive: true });
+
+  el.stage.addEventListener("touchcancel", () => {
+    endPinch(false);
+    touchStart = null;
+  }, { passive: true });
+
+  el.stage.addEventListener("dblclick", (event) => {
+    if (Date.now() - lastTouchAt < 900) return;
+    if (event.target.closest("button, a")) return;
+    toggleZoomAt(event.clientX, event.clientY);
+  });
 
   el.pageStrip.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-page]");
@@ -1745,6 +2023,28 @@ function showFatalError(error) {
   console.error(error);
 }
 
+// 大曲库托管在 Cloudflare R2：索引和曲谱文件都在这个地址下，相对路径加前缀即可
+const LIBRARY_BASE = "https://pub-ac6c486256464d70ad46f1c5518137f3.r2.dev";
+
+async function loadLibrary() {
+  if (!LIBRARY_BASE || LIBRARY_BASE.startsWith("__")) return [];
+  try {
+    const response = await fetch(`${LIBRARY_BASE}/library.json`, { cache: "no-cache" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    const abs = (path) => (path && !/^https?:/.test(path) ? `${LIBRARY_BASE}/${path}` : path);
+    return (data.items || []).map((item) => ({
+      ...item,
+      files: (item.files || []).map(abs),
+      thumb: abs(item.thumb),
+    }));
+  } catch (error) {
+    console.error("大曲库加载失败", error);
+    toast("大曲库暂时没加载上，只显示站内上传的谱");
+    return [];
+  }
+}
+
 async function init() {
   bindEvents();
   loadSetlists();
@@ -1754,7 +2054,8 @@ async function init() {
     const response = await fetch("data/scores.json", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
-    state.items = (data.items || []).map(prepareItem);
+    const library = await loadLibrary();
+    state.items = [...(data.items || []), ...library].map(prepareItem);
 
     applyFilters();
 
